@@ -30,6 +30,28 @@ const AdminModule = {
         location.reload();
     },
 
+    // ---------------- 날짜/시간 포맷 유틸리티 (타임존 보정) ----------------
+    formatToLocalDateTimeInput: (dateStr) => {
+        if (!dateStr) return '';
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return '';
+        const pad = (n) => String(n).padStart(2, '0');
+        const year = d.getFullYear();
+        const month = pad(d.getMonth() + 1);
+        const day = pad(d.getDate());
+        const hours = pad(d.getHours());
+        const minutes = pad(d.getMinutes());
+        return `${year}-${month}-${day}T${hours}:${minutes}`;
+    },
+
+    formatLocalDateTimeDisplay: (dateStr) => {
+        if (!dateStr) return '-';
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return '-';
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    },
+
     // ---------------- 기관 관리 ----------------
     loadInstitutions: async () => {
         const institutions = await window.DB.getInstitutions();
@@ -42,8 +64,8 @@ const AdminModule = {
                 tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:2rem;color:#94a3b8;">등록된 교육기관이 없습니다. '새 교육기관 등록' 버튼을 눌러 추가하세요.</td></tr>`;
             } else {
                 tbody.innerHTML = institutions.map((inst, idx) => {
-                    const startStr = inst.issue_start_at ? inst.issue_start_at.substring(0, 16).replace('T', ' ') : '-';
-                    const endStr = inst.issue_end_at ? inst.issue_end_at.substring(0, 16).replace('T', ' ') : '-';
+                    const startStr = AdminModule.formatLocalDateTimeDisplay(inst.issue_start_at);
+                    const endStr = AdminModule.formatLocalDateTimeDisplay(inst.issue_end_at);
 
                     // 현재 출력 가능 여부 판정
                     const now = new Date();
@@ -91,20 +113,23 @@ const AdminModule = {
         }
     },
 
+    editingInstitutionName: null,
+
     openInstitutionModal: (inst = null) => {
         const modal = document.getElementById('institutionModal');
         const title = document.getElementById('instModalTitle');
+        AdminModule.editingInstitutionName = inst ? inst.name : null;
 
         if (inst) {
             title.textContent = "교육기관 및 수료 정보 수정";
-            document.getElementById('instName').value = inst.name;
+            document.getElementById('instName').value = inst.name || '';
             document.getElementById('instName').disabled = true;
-            document.getElementById('instCourse').value = inst.course_name;
-            document.getElementById('instStartDate').value = inst.start_date;
-            document.getElementById('instEndDate').value = inst.end_date;
-            document.getElementById('instHours').value = inst.total_hours;
-            document.getElementById('instIssueStart').value = inst.issue_start_at ? inst.issue_start_at.substring(0, 16) : '';
-            document.getElementById('instIssueEnd').value = inst.issue_end_at ? inst.issue_end_at.substring(0, 16) : '';
+            document.getElementById('instCourse').value = inst.course_name || '';
+            document.getElementById('instStartDate').value = inst.start_date || '';
+            document.getElementById('instEndDate').value = inst.end_date || '';
+            document.getElementById('instHours').value = inst.total_hours || 8;
+            document.getElementById('instIssueStart').value = AdminModule.formatToLocalDateTimeInput(inst.issue_start_at);
+            document.getElementById('instIssueEnd').value = AdminModule.formatToLocalDateTimeInput(inst.issue_end_at);
         } else {
             title.textContent = "새 교육기관 등록";
             document.getElementById('instName').value = '';
@@ -114,19 +139,19 @@ const AdminModule = {
             document.getElementById('instEndDate').value = '';
             document.getElementById('instHours').value = 8;
 
-            // 기본값: 시작일은 오늘, 종료일은 3개월 뒤
+            // 기본값: 시작일은 오늘 로컬 시간, 종료일은 3개월 뒤
             const now = new Date();
             const future = new Date();
             future.setMonth(future.getMonth() + 3);
-            document.getElementById('instIssueStart').value = now.toISOString().substring(0, 16);
-            document.getElementById('instIssueEnd').value = future.toISOString().substring(0, 16);
+            document.getElementById('instIssueStart').value = AdminModule.formatToLocalDateTimeInput(now);
+            document.getElementById('instIssueEnd').value = AdminModule.formatToLocalDateTimeInput(future);
         }
 
         modal.style.display = 'flex';
     },
 
     saveInstitutionFromModal: async () => {
-        const name = document.getElementById('instName').value.trim();
+        const name = (AdminModule.editingInstitutionName || document.getElementById('instName').value || '').trim();
         const course = document.getElementById('instCourse').value.trim();
         const startDate = document.getElementById('instStartDate').value;
         const endDate = document.getElementById('instEndDate').value;
@@ -151,9 +176,10 @@ const AdminModule = {
         };
 
         await window.DB.saveInstitution(data);
+        AdminModule.editingInstitutionName = null;
         document.getElementById('institutionModal').style.display = 'none';
         await AdminModule.loadInstitutions();
-        alert("교육기관 정보가 저장되었습니다.");
+        alert("교육기관 및 수료증 출력 기간이 성공적으로 저장되었습니다.");
     },
 
     openEditInstitution: async (name) => {

@@ -53,15 +53,36 @@ const DB = {
         }
 
         if (serverData && serverData.institutions && serverData.institutions.length > 0) {
-            localStorage.setItem('camp_institutions', JSON.stringify(serverData.institutions));
-            if (serverData.students && serverData.students.length > 0) {
-                const deletedIds = JSON.parse(localStorage.getItem('camp_deleted_student_ids') || '[]');
-                const filtered = serverData.students.filter(s => 
-                    !deletedIds.includes(String(s.student_id || '').trim()) && !deletedIds.includes(String(s.id || '').trim())
-                );
-                localStorage.setItem('camp_students', JSON.stringify(filtered));
+            const localInsts = JSON.parse(localStorage.getItem('camp_institutions') || '[]');
+            if (localInsts.length === 0) {
+                localStorage.setItem('camp_institutions', JSON.stringify(serverData.institutions));
+            } else {
+                const merged = DB._mergeInstitutions(localInsts, serverData.institutions);
+                localStorage.setItem('camp_institutions', JSON.stringify(merged));
             }
-            if (serverData.seal_updated_at) {
+
+            if (serverData.students && serverData.students.length > 0) {
+                const localStudents = JSON.parse(localStorage.getItem('camp_students') || '[]');
+                const deletedIds = JSON.parse(localStorage.getItem('camp_deleted_student_ids') || '[]');
+                if (localStudents.length === 0) {
+                    const filtered = serverData.students.filter(s => 
+                        !deletedIds.includes(String(s.student_id || '').trim()) && !deletedIds.includes(String(s.id || '').trim())
+                    );
+                    localStorage.setItem('camp_students', JSON.stringify(filtered));
+                } else {
+                    const mergedStudents = [...localStudents];
+                    for (const sStu of serverData.students) {
+                        const sid = String(sStu.student_id || '').trim();
+                        if (deletedIds.includes(sid)) continue;
+                        const exists = mergedStudents.some(m => String(m.student_id || '').trim() === sid);
+                        if (!exists) {
+                            mergedStudents.push(sStu);
+                        }
+                    }
+                    localStorage.setItem('camp_students', JSON.stringify(mergedStudents));
+                }
+            }
+            if (serverData.seal_updated_at && !localStorage.getItem('seal_updated_at')) {
                 localStorage.setItem('seal_updated_at', serverData.seal_updated_at);
             }
         }
@@ -122,9 +143,35 @@ const DB = {
         }
     },
 
+    // 기관 스마트 병합 (로컬 수정본 보호 및 신규 기관 안전 추가)
+    _mergeInstitutions(localList, incomingList) {
+        const merged = [...localList];
+        for (const item of incomingList) {
+            const cleanName = (item.name || '').replace(/\s+/g, '').toLowerCase();
+            const localIdx = merged.findIndex(m => (m.name || '').replace(/\s+/g, '').toLowerCase() === cleanName);
+            if (localIdx === -1) {
+                merged.push(item);
+            } else {
+                const localItem = merged[localIdx];
+                // 로컬에서 사용자가 명시적으로 수정한 경우(또는 _is_locally_modified가 true) 로컬 데이터 우선
+                if (!localItem._is_locally_modified) {
+                    const localTime = localItem.updated_at ? new Date(localItem.updated_at).getTime() : 0;
+                    const incomingTime = item.updated_at ? new Date(item.updated_at).getTime() : 0;
+                    if (incomingTime > localTime) {
+                        merged[localIdx] = item;
+                    }
+                }
+            }
+        }
+        return merged;
+    },
+
     // ---------------- 교육기관 관련 ----------------
     async getInstitutions() {
-        // 1. 서버 API 조회
+        this._initLocalData();
+        let localInsts = JSON.parse(localStorage.getItem('camp_institutions') || '[]');
+
+        // 1. 서버 API 조회 (동적 백엔드 우선)
         try {
             const res = await fetch('/api/data?t=' + Date.now());
             if (res.ok) {
@@ -132,31 +179,34 @@ const DB = {
                 if (contentType.includes('application/json')) {
                     const data = await res.json();
                     if (data.institutions && data.institutions.length > 0) {
-                        localStorage.setItem('camp_institutions', JSON.stringify(data.institutions));
+                        localInsts = this._mergeInstitutions(localInsts, data.institutions);
+                        localStorage.setItem('camp_institutions', JSON.stringify(localInsts));
                         if (data.students) localStorage.setItem('camp_students', JSON.stringify(data.students));
                         if (data.seal_updated_at) localStorage.setItem('seal_updated_at', data.seal_updated_at);
-                        return data.institutions;
+                        return localInsts;
                     }
                 }
             }
         } catch (e) {}
 
-        // 2. 정적 JSON 직접 조회 (Cloudflare Pages 배포 환경)
+        // 2. 정적 JSON 직접 조회 (Cloudflare Pages 정적 호스팅 환경)
+        // 로컬스토리지에 이미 수정한 기관 데이터가 있으면 정적 JSON으로 덮어쓰지 않고 안전하게 병합!
         try {
             const staticRes = await fetch('database/app_data.json?t=' + Date.now());
             if (staticRes.ok) {
                 const data = await staticRes.json();
                 if (data.institutions && data.institutions.length > 0) {
-                    localStorage.setItem('camp_institutions', JSON.stringify(data.institutions));
-                    if (data.students) localStorage.setItem('camp_students', JSON.stringify(data.students));
-                    if (data.seal_updated_at) localStorage.setItem('seal_updated_at', data.seal_updated_at);
-                    return data.institutions;
+                    localInsts = this._mergeInstitutions(localInsts, data.institutions);
+                    localStorage.setItem('camp_institutions', JSON.stringify(localInsts));
+                    if (data.seal_updated_at && !localStorage.getItem('seal_updated_at')) {
+                        localStorage.setItem('seal_updated_at', data.seal_updated_at);
+                    }
+                    return localInsts;
                 }
             }
         } catch (e) {}
 
-        this._initLocalData();
-        return JSON.parse(localStorage.getItem('camp_institutions') || '[]');
+        return localInsts;
     },
 
     async getInstitutionByName(schoolName) {
@@ -182,14 +232,23 @@ const DB = {
         const list = JSON.parse(localStorage.getItem('camp_institutions') || '[]');
         const cleanName = (instData.name || '').replace(/\s+/g, '').toLowerCase();
         const idx = list.findIndex(i => (i.name || '').replace(/\s+/g, '').toLowerCase() === cleanName);
+        const nowIso = new Date().toISOString();
+
         if (idx >= 0) {
-            list[idx] = { ...list[idx], ...instData, updated_at: new Date().toISOString() };
+            list[idx] = { 
+                ...list[idx], 
+                ...instData, 
+                updated_at: nowIso,
+                _is_locally_modified: true
+            };
             savedItem = list[idx];
         } else {
             const newItem = {
                 id: instData.id || 'inst-' + Date.now(),
                 ...instData,
-                created_at: new Date().toISOString()
+                created_at: nowIso,
+                updated_at: nowIso,
+                _is_locally_modified: true
             };
             list.unshift(newItem);
             savedItem = newItem;

@@ -96,13 +96,21 @@ const App = {
     },
 
     // ---------------- 수료증 출력 가능 기간 체크 ----------------
+    formatLocalDateTimeDisplay: (dateStr) => {
+        if (!dateStr) return '';
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return '';
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    },
+
     checkIssuePeriod: (institution) => {
         const now = new Date();
         const sDate = institution.issue_start_at ? new Date(institution.issue_start_at) : null;
         const eDate = institution.issue_end_at ? new Date(institution.issue_end_at) : null;
 
-        const sStr = institution.issue_start_at ? institution.issue_start_at.substring(0, 16).replace('T', ' ') : '';
-        const eStr = institution.issue_end_at ? institution.issue_end_at.substring(0, 16).replace('T', ' ') : '';
+        const sStr = App.formatLocalDateTimeDisplay(institution.issue_start_at);
+        const eStr = App.formatLocalDateTimeDisplay(institution.issue_end_at);
 
         if (sDate && now < sDate) {
             return {
