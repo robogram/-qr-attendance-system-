@@ -758,21 +758,51 @@ def generate_qr_code(data):
 
 
 def process_certificate_photo(uploaded_file):
-    """수료증 사진 처리 및 최적화 (3:4 증명사진 비율 중앙 크롭 + EXIF 회전 보정)"""
+    """수료증 사진 처리 및 최적화 (HEIC/WEBP/JPG/PNG 전 포맷 지원 + 3:4 중앙 크롭 + EXIF 회전 보정)"""
     try:
         from PIL import ImageOps
         
-        if hasattr(uploaded_file, 'seek'):
-            uploaded_file.seek(0)
+        # HEIC/HEIF (아이폰/갤럭시 고효율 사진) 지원 등록
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+        
+        # UploadedFile 또는 BytesIO에서 바이트 안전 추출
+        if hasattr(uploaded_file, 'getvalue'):
+            raw_bytes = uploaded_file.getvalue()
+        else:
+            if hasattr(uploaded_file, 'seek'):
+                uploaded_file.seek(0)
+            raw_bytes = uploaded_file.read()
+        
+        if not raw_bytes:
+            st.error("❌ 사진 파일 데이터가 비어 있습니다. 다른 사진을 선택해주세요.")
+            return None, None
         
         # 파일 크기 체크
-        file_size = getattr(uploaded_file, 'size', None)
-        if file_size and (file_size / (1024 * 1024)) > MAX_IMAGE_SIZE_MB:
+        if (len(raw_bytes) / (1024 * 1024)) > MAX_IMAGE_SIZE_MB:
             st.warning(f"⚠️ 파일 크기가 {MAX_IMAGE_SIZE_MB}MB를 초과합니다. 자동으로 최적화합니다.")
         
-        # 이미지 열기 및 EXIF 회전 보정
-        img = Image.open(uploaded_file)
-        img = ImageOps.exif_transpose(img)
+        # 1차: PIL로 열기 및 EXIF 회전 보정
+        img = None
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
+            img = ImageOps.exif_transpose(img)
+        except Exception as pil_err:
+            # 2차 폴백: OpenCV 디코딩 (특수 인코딩 JPEG/PNG/WebP 대응)
+            try:
+                import numpy as np
+                import cv2
+                nparr = np.frombuffer(raw_bytes, np.uint8)
+                cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if cv_img is not None:
+                    img = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB))
+                else:
+                    raise pil_err
+            except Exception:
+                raise pil_err
         
         # RGB 변환 (RGBA/P/CMYK 등 안전 처리)
         if img.mode != 'RGB':
@@ -802,7 +832,7 @@ def process_certificate_photo(uploaded_file):
     
     except Exception as e:
         logger.error(f"Error processing certificate photo: {e}")
-        st.error(f"❌ 사진 처리 실패: {str(e)}")
+        st.error("❌ 이미지 파일만 업로드할 수 있습니다. (JPG, PNG, HEIC 등 사진 파일을 선택해주세요)")
         return None, None
 
 
@@ -1770,34 +1800,49 @@ def main():
         if is_eligible:
             st.success("🎉 축하합니다! 이 수업의 수료증 발급 자격을 획득하셨습니다!")
             
-            st.markdown("### 📸 사진 등록 (선택사항 — 촬영/선택 시 수료증에 즉시 반영)")
+            st.markdown("### 📸 사진 등록")
+            st.markdown(
+                "<p style='font-size: 0.85rem; color: #64748b; margin-top: -10px; margin-bottom: 12px;'>"
+                "선택사항 · 촬영하거나 선택하면 수료증에 즉시 반영됩니다."
+                "</p>",
+                unsafe_allow_html=True
+            )
             
-            photo_state_key = f"cert_photo_bytes_{student_name}_{selected_group_info['group_id']}"
+            gid_key = str(selected_group_info['group_id'])
+            photo_state_key = f"cert_photo_bytes_{student_name}_{gid_key}"
+            last_sig_key = f"cert_photo_sig_{student_name}_{gid_key}"
+            
             photo_method = st.radio(
-                "사진 등록 방법 선택",
-                ["📷 카메라로 직접 촬영", "🖼️ 앨범/파일에서 선택"],
+                "사진 등록 방법",
+                ["📷 카메라로 직접 촬영", "🖼️ 저장된 사진 업로드"],
                 horizontal=True,
-                key=f"photo_method_{selected_group_info['group_id']}"
+                key=f"photo_method_{gid_key}"
             )
             
             raw_photo_input = None
             if photo_method == "📷 카메라로 직접 촬영":
                 raw_photo_input = st.camera_input(
                     "얼굴이 정면으로 나오도록 촬영해주세요",
-                    key=f"student_photo_camera_{selected_group_info['group_id']}"
+                    key=f"student_photo_camera_{gid_key}"
                 )
             else:
+                # type=None으로 설정해 모바일 OS의 카메라 중복 팝업 방지 및 HEIC/JPG/PNG 전체 허용
                 raw_photo_input = st.file_uploader(
-                    "사진 선택 (스마트폰 앨범/카메라 지원)",
-                    type=['png', 'jpg', 'jpeg', 'webp'],
-                    help="📸 사진이 자동으로 회전 보정되고 3:4 증명사진 비율로 최적화됩니다",
-                    key=f"student_photo_upload_{selected_group_info['group_id']}"
+                    "기기에 저장된 사진 파일 선택",
+                    type=None,
+                    help="저장된 사진(JPG, PNG, HEIC 등)을 선택하면 자동으로 3:4 증명사진 비율로 반영됩니다.",
+                    key=f"student_photo_upload_{gid_key}"
                 )
             
             if raw_photo_input is not None:
-                processed_buf, preview_img = process_certificate_photo(raw_photo_input)
-                if processed_buf and preview_img:
-                    st.session_state[photo_state_key] = processed_buf.getvalue()
+                file_sig = f"{photo_method}_{getattr(raw_photo_input, 'name', '')}_{getattr(raw_photo_input, 'size', 0)}"
+                if st.session_state.get(last_sig_key) != file_sig:
+                    processed_buf, preview_img = process_certificate_photo(raw_photo_input)
+                    if processed_buf and preview_img:
+                        st.session_state[photo_state_key] = processed_buf.getvalue()
+                        st.session_state[last_sig_key] = file_sig
+            else:
+                st.session_state.pop(last_sig_key, None)
             
             photo_buffer = None
             if st.session_state.get(photo_state_key):
@@ -1808,7 +1853,7 @@ def main():
                     photo_buffer.seek(0)
                 with col2:
                     st.success("✅ 사진이 수료증에 자동 반영되었습니다!")
-                    if st.button("🗑️ 등록된 사진 지우기", key=f"clear_cert_photo_{selected_group_info['group_id']}"):
+                    if st.button("🗑️ 등록된 사진 지우기", key=f"clear_cert_photo_{gid_key}"):
                         st.session_state.pop(photo_state_key, None)
                         st.rerun()
             
