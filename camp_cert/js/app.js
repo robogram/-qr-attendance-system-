@@ -6,6 +6,9 @@
 const App = {
     currentStudent: null,
     currentInstitution: null,
+    cameraStream: null,
+    cameraFacingMode: 'user',
+    pendingCapturedBase64: null,
 
     init: async () => {
         // 서버와 데이터 및 직인 실시간 동기화 초기화 (스마트폰 & PC 동일 데이터 보장)
@@ -200,87 +203,377 @@ const App = {
         }
     },
 
-    // ---------------- 학생 사진 업로드 및 EXIF/비율 최적화 ----------------
-    handlePhotoUpload: async (file) => {
+    // ---------------- 세션 안전 복구 헬퍼 ----------------
+    ensureCurrentContext: () => {
+        if (!App.currentStudent) {
+            try {
+                const cached = sessionStorage.getItem('current_student');
+                if (cached) App.currentStudent = JSON.parse(cached);
+            } catch (e) {}
+        }
+        if (!App.currentInstitution) {
+            try {
+                const cachedInst = sessionStorage.getItem('current_institution');
+                if (cachedInst) App.currentInstitution = JSON.parse(cachedInst);
+            } catch (e) {}
+        }
+    },
+
+    // ---------------- 압축된 사진을 수료증 UI에 최우선 반영 + 백그라운드 저장 ----------------
+    applyStudentPhoto: async (compressedBase64) => {
+        App.ensureCurrentContext();
+        if (!App.currentStudent) {
+            alert("로그인 정보가 만료되었습니다. 다시 로그인 후 사진을 등록해주세요.");
+            App.updatePhotoThumbnail();
+            return;
+        }
+
+        // 1. UI 및 수료증에 최우선 즉시 반영 (스토리지/네트워크 오류로 화면 반영이 막히지 않도록 분리)
+        App.currentStudent.photo_url = compressedBase64;
+        App.updatePhotoThumbnail();
+
+        if (App.currentInstitution && window.CertificateEngine) {
+            window.CertificateEngine.renderCertificate(App.currentStudent, App.currentInstitution);
+        }
+
+        const statusMsg = document.getElementById('photoStatusMsg');
+        if (statusMsg) {
+            statusMsg.textContent = "✅ 사진이 수료증에 정상 반영되었습니다!";
+            statusMsg.style.color = "#059669";
+            statusMsg.style.display = "block";
+        }
+
+        // 2. 세션 및 DB 저장은 개별 예외 처리로 안전하게 수행
+        try {
+            sessionStorage.setItem('current_student', JSON.stringify(App.currentStudent));
+        } catch (storageErr) {
+            console.warn("sessionStorage 저장 용량 제한:", storageErr);
+        }
+
+        try {
+            if (window.DB && window.DB.updateStudentPhoto) {
+                await window.DB.updateStudentPhoto(
+                    App.currentStudent.school_name,
+                    App.currentStudent.student_id,
+                    compressedBase64
+                );
+            }
+        } catch (dbErr) {
+            console.warn("DB 사진 저장 중 오류(현재 화면 및 다운로드에는 정상 반영됨):", dbErr);
+        }
+    },
+
+    // ---------------- 인앱 실시간 카메라 촬영 (모바일 탭 리로드 방지 + PC 웹캠 지원) ----------------
+    openCameraCapture: async () => {
+        const modal = document.getElementById('cameraCaptureModal');
+        const fallbackInput = document.getElementById('cameraInput');
+
+        // getUserMedia 미지원(HTTP 로컬 접속 등) 시 즉시 기본 카메라 앱으로 폴백
+        if (!modal || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            if (fallbackInput) fallbackInput.click();
+            return;
+        }
+
+        App.pendingCapturedBase64 = null;
+        modal.style.display = 'flex';
+        const started = await App.startCameraStream(App.cameraFacingMode);
+        if (!started) {
+            // 카메라 권한 거부 또는 장치 없음 시 모달을 닫고 기본 카메라/파일 선택으로 폴백
+            App.closeCameraModal();
+            if (fallbackInput) fallbackInput.click();
+        }
+    },
+
+    startCameraStream: async (facingMode = 'user') => {
+        App.stopCameraStream();
+
+        const video = document.getElementById('cameraVideoPreview');
+        const previewImg = document.getElementById('cameraCapturedPreview');
+        const guide = document.getElementById('cameraGuideOverlay');
+        const liveControls = document.getElementById('cameraLiveControls');
+        const confirmControls = document.getElementById('cameraConfirmControls');
+
+        if (previewImg) previewImg.style.display = 'none';
+        if (video) video.style.display = 'block';
+        if (guide) guide.style.display = 'flex';
+        if (liveControls) liveControls.style.display = 'flex';
+        if (confirmControls) confirmControls.style.display = 'none';
+
+        try {
+            let stream = null;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 960 } },
+                    audio: false
+                });
+            } catch (constraintErr) {
+                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            }
+
+            App.cameraStream = stream;
+            App.cameraFacingMode = facingMode;
+
+            if (video) {
+                video.srcObject = stream;
+                video.style.transform = (facingMode === 'user') ? 'scaleX(-1)' : 'none';
+                await video.play();
+            }
+            return true;
+        } catch (err) {
+            console.warn("실시간 카메라 실행 불가 (기본 카메라 입력으로 전환):", err);
+            return false;
+        }
+    },
+
+    switchCameraFacing: async () => {
+        const nextMode = (App.cameraFacingMode === 'user') ? 'environment' : 'user';
+        await App.startCameraStream(nextMode);
+    },
+
+    takeCameraSnapshot: () => {
+        const video = document.getElementById('cameraVideoPreview');
+        const previewImg = document.getElementById('cameraCapturedPreview');
+        const guide = document.getElementById('cameraGuideOverlay');
+        const liveControls = document.getElementById('cameraLiveControls');
+        const confirmControls = document.getElementById('cameraConfirmControls');
+
+        if (!video || !video.videoWidth || !video.videoHeight) {
+            alert("카메라 화면이 준비될 때까지 잠시 기다려주세요.");
+            return;
+        }
+
+        const targetW = 300;
+        const targetH = 400;
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const videoRatio = vw / vh;
+        const targetRatio = targetW / targetH;
+        let sx, sy, sw, sh;
+
+        if (videoRatio > targetRatio) {
+            sh = vh;
+            sw = vh * targetRatio;
+            sx = (vw - sw) / 2;
+            sy = 0;
+        } else {
+            sw = vw;
+            sh = vw / targetRatio;
+            sx = 0;
+            sy = (vh - sh) / 2;
+        }
+
+        ctx.save();
+        if (App.cameraFacingMode === 'user') {
+            ctx.translate(targetW, 0);
+            ctx.scale(-1, 1);
+        }
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
+        ctx.restore();
+
+        App.pendingCapturedBase64 = canvas.toDataURL('image/jpeg', 0.88);
+
+        if (previewImg) {
+            previewImg.src = App.pendingCapturedBase64;
+            previewImg.style.display = 'block';
+        }
+        video.style.display = 'none';
+        if (guide) guide.style.display = 'none';
+        if (liveControls) liveControls.style.display = 'none';
+        if (confirmControls) confirmControls.style.display = 'grid';
+    },
+
+    retakeCameraPhoto: () => {
+        App.pendingCapturedBase64 = null;
+        const video = document.getElementById('cameraVideoPreview');
+        const previewImg = document.getElementById('cameraCapturedPreview');
+        const guide = document.getElementById('cameraGuideOverlay');
+        const liveControls = document.getElementById('cameraLiveControls');
+        const confirmControls = document.getElementById('cameraConfirmControls');
+
+        if (previewImg) previewImg.style.display = 'none';
+        if (video) video.style.display = 'block';
+        if (guide) guide.style.display = 'flex';
+        if (liveControls) liveControls.style.display = 'flex';
+        if (confirmControls) confirmControls.style.display = 'none';
+    },
+
+    confirmCameraPhoto: async () => {
+        const captured = App.pendingCapturedBase64;
+        App.closeCameraModal();
+        if (captured) {
+            await App.applyStudentPhoto(captured);
+        }
+    },
+
+    stopCameraStream: () => {
+        if (App.cameraStream) {
+            try {
+                App.cameraStream.getTracks().forEach(track => track.stop());
+            } catch (e) {}
+            App.cameraStream = null;
+        }
+        const video = document.getElementById('cameraVideoPreview');
+        if (video) {
+            video.srcObject = null;
+        }
+    },
+
+    closeCameraModal: () => {
+        App.stopCameraStream();
+        App.pendingCapturedBase64 = null;
+        const modal = document.getElementById('cameraCaptureModal');
+        if (modal) modal.style.display = 'none';
+    },
+
+    // ---------------- 이미지 소스 -> 3:4(300x400) JPEG 압축 헬퍼 ----------------
+    cropSourceToBase64: (source, naturalW, naturalH) => {
+        const targetW = 300;
+        const targetH = 400;
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+
+        const imgRatio = naturalW / naturalH;
+        const targetRatio = targetW / targetH;
+        let sx, sy, sw, sh;
+
+        if (imgRatio > targetRatio) {
+            sh = naturalH;
+            sw = naturalH * targetRatio;
+            sx = (naturalW - sw) / 2;
+            sy = 0;
+        } else {
+            sw = naturalW;
+            sh = naturalW / targetRatio;
+            sx = 0;
+            sy = (naturalH - sh) / 2;
+        }
+
+        ctx.drawImage(source, sx, sy, sw, sh, 0, 0, targetW, targetH);
+        return canvas.toDataURL('image/jpeg', 0.88);
+    },
+
+    loadImageElement: (src) => {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = (e) => reject(e);
+            img.src = src;
+        });
+    },
+
+    readFileAsDataURL: (file) => {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = (e) => reject(e);
+            reader.readAsDataURL(file);
+        });
+    },
+
+    // ---------------- 학생 사진 업로드 및 3단계 안전 EXIF/고화질 최적화 ----------------
+    handlePhotoUpload: async (file, inputEl = null) => {
         if (!file) return;
 
         // 대용량 스마트폰 폰카 사진(최대 50MB) 완벽 지원
         if (file.size > 50 * 1024 * 1024) {
             alert("사진 용량은 최대 50MB 이하만 지원됩니다.");
+            if (inputEl) inputEl.value = '';
             return;
         }
 
         const thumb = document.getElementById('photoPreviewThumb');
         const emptySvg = document.getElementById('photoEmptySvg');
         const spinner = document.getElementById('photoUploadingSpinner');
+        const statusMsg = document.getElementById('photoStatusMsg');
 
         if (thumb) thumb.style.display = 'none';
         if (emptySvg) emptySvg.style.display = 'none';
         if (spinner) spinner.style.display = 'block';
+        if (statusMsg) statusMsg.style.display = 'none';
 
-        const objectUrl = URL.createObjectURL(file);
-        const img = new Image();
+        let compressedBase64 = null;
 
-        img.onload = async () => {
-            try {
-                // 3:4 여권/증명사진 비율로 리사이즈 및 캔버스 압축 (가로 300 x 세로 400)
-                const targetW = 300;
-                const targetH = 400;
-                const canvas = document.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = canvas.getContext('2d');
-
-                // 중앙 크롭 비율 계산
-                const naturalW = img.naturalWidth || img.width;
-                const naturalH = img.naturalHeight || img.height;
-                const imgRatio = naturalW / naturalH;
-                const targetRatio = targetW / targetH;
-                let sx, sy, sw, sh;
-
-                if (imgRatio > targetRatio) {
-                    sh = naturalH;
-                    sw = naturalH * targetRatio;
-                    sx = (naturalW - sw) / 2;
-                    sy = 0;
-                } else {
-                    sw = naturalW;
-                    sh = naturalW / targetRatio;
-                    sx = 0;
-                    sy = (naturalH - sh) / 2;
+        try {
+            // 1단계: createImageBitmap (EXIF 회전 자동 보정 + 고화질 폰카 메모리 절약)
+            if (typeof createImageBitmap === 'function') {
+                let bitmap = null;
+                try {
+                    try {
+                        bitmap = await createImageBitmap(file, {
+                            resizeWidth: 900,
+                            resizeQuality: 'high',
+                            imageOrientation: 'from-image'
+                        });
+                    } catch (optErr) {
+                        bitmap = await createImageBitmap(file);
+                    }
+                    if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
+                        compressedBase64 = App.cropSourceToBase64(bitmap, bitmap.width, bitmap.height);
+                    }
+                } catch (bmpErr) {
+                    console.warn("createImageBitmap 실패, FileReader로 전환:", bmpErr);
+                } finally {
+                    if (bitmap && typeof bitmap.close === 'function') {
+                        try { bitmap.close(); } catch (e) {}
+                    }
                 }
-
-                ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
-                const compressedBase64 = canvas.toDataURL('image/jpeg', 0.9);
-
-                // DB 및 세션 업데이트
-                App.currentStudent.photo_url = compressedBase64;
-                sessionStorage.setItem('current_student', JSON.stringify(App.currentStudent));
-                await window.DB.updateStudentPhoto(
-                    App.currentStudent.school_name,
-                    App.currentStudent.student_id,
-                    compressedBase64
-                );
-
-                // UI 갱신 및 수료증 즉시 합성
-                App.updatePhotoThumbnail();
-                window.CertificateEngine.renderCertificate(App.currentStudent, App.currentInstitution);
-            } catch (err) {
-                console.error("사진 처리 중 오류:", err);
-                alert("사진 등록 중 문제가 발생했습니다. 다시 시도해주세요.");
-                App.updatePhotoThumbnail();
-            } finally {
-                URL.revokeObjectURL(objectUrl);
             }
-        };
 
-        img.onerror = () => {
-            URL.revokeObjectURL(objectUrl);
-            alert("사진 파일을 읽을 수 없습니다. 다시 촬영해주세요.");
+            // 2단계 Fallback: FileReader.readAsDataURL (모바일 카메라 임시 파일 핸들에 가장 안전)
+            if (!compressedBase64) {
+                try {
+                    const dataUrl = await App.readFileAsDataURL(file);
+                    const img = await App.loadImageElement(dataUrl);
+                    const nw = img.naturalWidth || img.width;
+                    const nh = img.naturalHeight || img.height;
+                    if (nw > 0 && nh > 0) {
+                        compressedBase64 = App.cropSourceToBase64(img, nw, nh);
+                    }
+                } catch (frErr) {
+                    console.warn("FileReader 디코딩 실패, ObjectURL로 전환:", frErr);
+                }
+            }
+
+            // 3단계 Fallback: URL.createObjectURL
+            if (!compressedBase64) {
+                const objectUrl = URL.createObjectURL(file);
+                try {
+                    const img = await App.loadImageElement(objectUrl);
+                    const nw = img.naturalWidth || img.width;
+                    const nh = img.naturalHeight || img.height;
+                    if (nw > 0 && nh > 0) {
+                        compressedBase64 = App.cropSourceToBase64(img, nw, nh);
+                    }
+                } finally {
+                    URL.revokeObjectURL(objectUrl);
+                }
+            }
+
+            if (!compressedBase64) {
+                throw new Error("이미지 디코딩에 실패했습니다.");
+            }
+
+            await App.applyStudentPhoto(compressedBase64);
+        } catch (err) {
+            console.error("사진 처리 중 오류:", err);
+            alert("사진을 불러오는 중 문제가 발생했습니다.\n'앨범에서 선택'으로 다시 시도하거나, Chrome/Safari 브라우저에서 실행해주세요.");
             App.updatePhotoThumbnail();
-        };
-
-        img.src = objectUrl;
+        } finally {
+            // 반드시 파일 읽기가 모두 완료된 뒤에 input 값 리셋 (모바일 임시 파일 핸들 유실 방지)
+            if (inputEl) {
+                try { inputEl.value = ''; } catch (e) {}
+            }
+        }
     },
 
     // ---------------- 시크릿 관리자 모드 (3초 롱프레스) ----------------
@@ -424,10 +717,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const input = document.getElementById(id);
         if (input) {
             input.addEventListener('change', (e) => {
-                if (e.target.files && e.target.files[0]) {
-                    App.handlePhotoUpload(e.target.files[0]);
+                const selectedFile = e.target.files && e.target.files[0];
+                if (selectedFile) {
+                    // input 리셋은 handlePhotoUpload 내부 finally에서 수행 (모바일 카메라 파일 핸들 유실 방지)
+                    App.handlePhotoUpload(selectedFile, e.target);
                 }
-                e.target.value = ''; // 재촬영 및 재선택 가능하도록 리셋
             });
         }
     });

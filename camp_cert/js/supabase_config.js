@@ -181,7 +181,23 @@ const DB = {
                     if (data.institutions && data.institutions.length > 0) {
                         localInsts = this._mergeInstitutions(localInsts, data.institutions);
                         localStorage.setItem('camp_institutions', JSON.stringify(localInsts));
-                        if (data.students) localStorage.setItem('camp_students', JSON.stringify(data.students));
+                        if (data.students) {
+                            const prevLocal = JSON.parse(localStorage.getItem('camp_students') || '[]');
+                            const prevPhotoMap = {};
+                            prevLocal.forEach(ps => {
+                                if (ps && ps.photo_url) {
+                                    const key = `${(ps.school_name || '').trim()}::${String(ps.student_id || '').trim()}`;
+                                    prevPhotoMap[key] = ps.photo_url;
+                                }
+                            });
+                            const mergedStudents = data.students.map(s => {
+                                const key = `${(s.school_name || '').trim()}::${String(s.student_id || '').trim()}`;
+                                return (!s.photo_url && prevPhotoMap[key]) ? { ...s, photo_url: prevPhotoMap[key] } : s;
+                            });
+                            try {
+                                localStorage.setItem('camp_students', JSON.stringify(mergedStudents));
+                            } catch (storageErr) {}
+                        }
                         if (data.seal_updated_at) localStorage.setItem('seal_updated_at', data.seal_updated_at);
                         return localInsts;
                     }
@@ -285,7 +301,7 @@ const DB = {
     async getStudents(schoolName = null) {
         const deletedIds = JSON.parse(localStorage.getItem('camp_deleted_student_ids') || '[]');
 
-        // 1. 서버 API 조회
+        // 1. 서버 API 조회 (로컬에 등록된 photo_url이 비어있는 서버 응답에 덮어써지지 않도록 보존)
         try {
             const res = await fetch('/api/data?t=' + Date.now());
             if (res.ok) {
@@ -293,27 +309,64 @@ const DB = {
                 if (contentType.includes('application/json')) {
                     const data = await res.json();
                     if (data.students && data.students.length > 0) {
+                        const prevLocal = JSON.parse(localStorage.getItem('camp_students') || '[]');
+                        const prevPhotoMap = {};
+                        prevLocal.forEach(ps => {
+                            if (ps && ps.photo_url) {
+                                const key = `${(ps.school_name || '').trim()}::${String(ps.student_id || '').trim()}`;
+                                prevPhotoMap[key] = ps.photo_url;
+                            }
+                        });
                         const validStudents = data.students.filter(s => 
                             !deletedIds.includes(String(s.student_id || '').trim()) && 
                             !deletedIds.includes(String(s.id || '').trim())
-                        );
-                        localStorage.setItem('camp_students', JSON.stringify(validStudents));
+                        ).map(s => {
+                            const key = `${(s.school_name || '').trim()}::${String(s.student_id || '').trim()}`;
+                            if (!s.photo_url && prevPhotoMap[key]) {
+                                return { ...s, photo_url: prevPhotoMap[key] };
+                            }
+                            return s;
+                        });
+                        try {
+                            localStorage.setItem('camp_students', JSON.stringify(validStudents));
+                        } catch (storageErr) {
+                            console.warn('localStorage 학생 목록 저장 용량 제한:', storageErr);
+                        }
                     }
                 }
             }
         } catch (e) {}
 
         // 2. 정적 JSON 직접 조회 (Cloudflare Pages 배포 환경 fallback)
+        // 로컬에 등록된 학생 사진(photo_url)이 정적 JSON으로 덮어써지지 않도록 보존
         try {
             const staticRes = await fetch('database/app_data.json?t=' + Date.now());
             if (staticRes.ok) {
                 const data = await staticRes.json();
                 if (data.students && data.students.length > 0) {
+                    const prevLocal = JSON.parse(localStorage.getItem('camp_students') || '[]');
+                    const prevPhotoMap = {};
+                    prevLocal.forEach(ps => {
+                        if (ps && ps.photo_url) {
+                            const key = `${(ps.school_name || '').trim()}::${String(ps.student_id || '').trim()}`;
+                            prevPhotoMap[key] = ps.photo_url;
+                        }
+                    });
                     const validStudents = data.students.filter(s => 
                         !deletedIds.includes(String(s.student_id || '').trim()) && 
                         !deletedIds.includes(String(s.id || '').trim())
-                    );
-                    localStorage.setItem('camp_students', JSON.stringify(validStudents));
+                    ).map(s => {
+                        const key = `${(s.school_name || '').trim()}::${String(s.student_id || '').trim()}`;
+                        if (!s.photo_url && prevPhotoMap[key]) {
+                            return { ...s, photo_url: prevPhotoMap[key] };
+                        }
+                        return s;
+                    });
+                    try {
+                        localStorage.setItem('camp_students', JSON.stringify(validStudents));
+                    } catch (storageErr) {
+                        console.warn('localStorage 학생 목록 저장 용량 제한:', storageErr);
+                    }
                 }
             }
         } catch (e) {}
@@ -394,11 +447,20 @@ const DB = {
 
     async updateStudentPhoto(schoolName, studentId, photoBase64) {
         const list = JSON.parse(localStorage.getItem('camp_students') || '[]');
-        const idx = list.findIndex(s => s.school_name === schoolName && s.student_id === studentId);
+        const cleanSchool = (schoolName || '').replace(/\s+/g, '').toLowerCase();
+        const cleanId = String(studentId || '').trim();
+        const idx = list.findIndex(s =>
+            (s.school_name || '').replace(/\s+/g, '').toLowerCase() === cleanSchool &&
+            String(s.student_id || '').trim() === cleanId
+        );
         if (idx >= 0) {
             list[idx].photo_url = photoBase64;
             list[idx].updated_at = new Date().toISOString();
-            localStorage.setItem('camp_students', JSON.stringify(list));
+            try {
+                localStorage.setItem('camp_students', JSON.stringify(list));
+            } catch (storageErr) {
+                console.warn('localStorage 사진 저장 용량 초과 (세션/서버 동기화 계속 진행):', storageErr);
+            }
             await this._pushToServer(null, list);
         }
     },

@@ -758,30 +758,44 @@ def generate_qr_code(data):
 
 
 def process_certificate_photo(uploaded_file):
-    """수료증 사진 처리 및 최적화"""
+    """수료증 사진 처리 및 최적화 (3:4 증명사진 비율 중앙 크롭 + EXIF 회전 보정)"""
     try:
         from PIL import ImageOps
         
+        if hasattr(uploaded_file, 'seek'):
+            uploaded_file.seek(0)
+        
         # 파일 크기 체크
-        file_size_mb = uploaded_file.size / (1024 * 1024)
-        if file_size_mb > MAX_IMAGE_SIZE_MB:
+        file_size = getattr(uploaded_file, 'size', None)
+        if file_size and (file_size / (1024 * 1024)) > MAX_IMAGE_SIZE_MB:
             st.warning(f"⚠️ 파일 크기가 {MAX_IMAGE_SIZE_MB}MB를 초과합니다. 자동으로 최적화합니다.")
         
         # 이미지 열기 및 EXIF 회전 보정
         img = Image.open(uploaded_file)
         img = ImageOps.exif_transpose(img)
         
-        # 크기 조정
-        if img.size[0] > MAX_IMAGE_DIMENSIONS[0] or img.size[1] > MAX_IMAGE_DIMENSIONS[1]:
-            img.thumbnail(MAX_IMAGE_DIMENSIONS, Image.Resampling.LANCZOS)
-        
-        # RGB 변환
-        if img.mode not in ('RGB', 'L'):
+        # RGB 변환 (RGBA/P/CMYK 등 안전 처리)
+        if img.mode != 'RGB':
             img = img.convert('RGB')
+        
+        # 3:4 증명사진 비율 중앙 크롭 후 고화질 리사이즈 (600x800)
+        natural_w, natural_h = img.size
+        target_ratio = 3.0 / 4.0
+        img_ratio = natural_w / float(natural_h)
+        if img_ratio > target_ratio:
+            new_w = int(natural_h * target_ratio)
+            left = (natural_w - new_w) // 2
+            img = img.crop((left, 0, left + new_w, natural_h))
+        else:
+            new_h = int(natural_w / target_ratio)
+            top = (natural_h - new_h) // 2
+            img = img.crop((0, top, natural_w, top + new_h))
+        
+        img = img.resize((600, 800), Image.Resampling.LANCZOS)
         
         # 버퍼에 저장
         img_buffer = io.BytesIO()
-        img.save(img_buffer, format='JPEG', quality=IMAGE_QUALITY, optimize=True)
+        img.save(img_buffer, format='JPEG', quality=90, optimize=True)
         img_buffer.seek(0)
         
         return img_buffer, img
@@ -792,144 +806,260 @@ def process_certificate_photo(uploaded_file):
         return None, None
 
 
-def generate_certificate(student_name, school_name, course_name, start_date, end_date, total_hours, photo_buffer=None):
-    """수료증 이미지 생성"""
+def _load_cert_font(paths, size):
+    for p in paths:
+        try:
+            return ImageFont.truetype(p, size)
+        except Exception:
+            continue
     try:
+        return ImageFont.truetype("Arial.ttf", size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _find_cert_asset(candidates):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for rel in candidates:
+        full = rel if os.path.isabs(rel) else os.path.join(base_dir, rel)
+        if os.path.exists(full):
+            return full
+        if os.path.exists(rel):
+            return rel
+    return None
+
+
+def generate_certificate(student_name, school_name, course_name, start_date, end_date, total_hours, photo_buffer=None):
+    """수료증 이미지 생성 (코딩캠프용 수료증앱만들기 공식 디자인 기준: 1600x2120 고해상도)"""
+    try:
+        from PIL import ImageOps
+        
         # 최종 보정
         if not school_name or str(school_name).strip() == "":
             if "홍인희" in str(student_name):
                 school_name = "감정초등학교"
-                
-        width, height = 800, 1000
-        certificate = Image.new('RGB', (width, height), 'white')
+        
+        # 2배 고해상도 캔버스 (800x1060 * 2 = 1600x2120, 300DPI급 선명도)
+        s = 2
+        width, height = 800 * s, 1060 * s
+        certificate = Image.new('RGBA', (width, height), (255, 255, 255, 255))
+        
+        # 1. 바탕화면 워터마크 이미지 합성 (cert_bg.jpg, 70% 투명도)
+        bg_path = _find_cert_asset([
+            "cert_bg.jpg",
+            os.path.join("assets", "cert_bg.jpg"),
+            os.path.join("코딩캠프용 수료증앱만들기", "assets", "cert_bg.jpg"),
+            os.path.join("camp_cert", "assets", "cert_bg.jpg"),
+        ])
+        if bg_path:
+            try:
+                bg_img = Image.open(bg_path).convert('RGBA')
+                bg_img = ImageOps.fit(bg_img, (width, height), method=Image.Resampling.LANCZOS)
+                r_ch, g_ch, b_ch, a_ch = bg_img.split()
+                a_ch = a_ch.point(lambda p: int(p * 0.70))
+                bg_img = Image.merge('RGBA', (r_ch, g_ch, b_ch, a_ch))
+                certificate = Image.alpha_composite(certificate, bg_img)
+            except Exception as bg_err:
+                logger.warning(f"Background image load failed: {bg_err}")
+        
         draw = ImageDraw.Draw(certificate)
         
-        # 테두리
-        border_color = '#DAA520'
-        draw.rectangle([20, 20, width-20, height-20], outline=border_color, width=10)
-        draw.rectangle([30, 30, width-30, height-30], outline=border_color, width=3)
+        # 2. 외곽 더블 골드 테두리 (#DAA520)
+        gold_color = '#DAA520'
+        draw.rectangle([20 * s, 20 * s, width - 20 * s, height - 20 * s], outline=gold_color, width=10 * s)
+        draw.rectangle([32 * s, 32 * s, width - 32 * s, height - 32 * s], outline=gold_color, width=3 * s)
         
-        # 폰트 설정 (환경별 다각도 탐색)
-        font_paths = [
-            "malgun.ttf",                               # Windows
-            "C:/Windows/Fonts/malgun.ttf",              # Windows Full Path
-            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",  # Linux (Hugging Face)
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", # Linux Noto
-            "/usr/share/fonts/nanum/NanumGothic.ttf",   # Linux alternative
-            "NanumGothic.ttf"                           # Bundled (if exists)
+        # 폰트 설정 (Windows / Linux 환경별 Bold / Regular / Serif 탐색)
+        bold_font_paths = [
+            "malgunbd.ttf",
+            "C:/Windows/Fonts/malgunbd.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/nanum/NanumGothicBold.ttf",
+            "malgun.ttf",
+            "C:/Windows/Fonts/malgun.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            "NanumGothic.ttf",
         ]
+        regular_font_paths = [
+            "malgun.ttf",
+            "C:/Windows/Fonts/malgun.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/nanum/NanumGothic.ttf",
+            "NanumGothic.ttf",
+        ]
+        serif_font_paths = [
+            "georgiab.ttf",
+            "C:/Windows/Fonts/georgiab.ttf",
+            "georgia.ttf",
+            "C:/Windows/Fonts/georgia.ttf",
+            "timesbd.ttf",
+            "C:/Windows/Fonts/timesbd.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        ] + bold_font_paths
         
-        title_font = None
-        subtitle_font = None
-        body_font = None
+        title_font = _load_cert_font(bold_font_paths, 56 * s)
+        subtitle_font = _load_cert_font(serif_font_paths, 26 * s)
+        label_font = _load_cert_font(regular_font_paths, 21 * s)
+        value_font = _load_cert_font(bold_font_paths, 21 * s)
+        statement_font = _load_cert_font(bold_font_paths, 25 * s)
+        date_font = _load_cert_font(regular_font_paths, 24 * s)
+        issuer_font = _load_cert_font(bold_font_paths, 50 * s)
         
-        for p in font_paths:
-            try:
-                title_font = ImageFont.truetype(p, 60)
-                subtitle_font = ImageFont.truetype(p, 30)
-                body_font = ImageFont.truetype(p, 24)
-                logger.info(f"Loaded font: {p}")
-                break
-            except:
-                continue
+        # 3. 제목 "수  료  증"
+        title_text = "수  료  증"
+        t_bbox = draw.textbbox((0, 0), title_text, font=title_font)
+        t_w = t_bbox[2] - t_bbox[0]
+        draw.text(((width - t_w) / 2, 110 * s), title_text, fill='#000000', font=title_font)
         
-        if title_font is None:
-            logger.warning("No Hangul font found. Falling back to default (text may be corrupted)")
-            try:
-                title_font = ImageFont.truetype("Arial.ttf", 60)
-                subtitle_font = ImageFont.truetype("Arial.ttf", 30)
-                body_font = ImageFont.truetype("Arial.ttf", 24)
-            except:
-                title_font = ImageFont.load_default()
-                subtitle_font = ImageFont.load_default()
-                body_font = ImageFont.load_default()
-        # 제목
-        title = "수 료 증"
-        title_bbox = draw.textbbox((0, 0), title, font=title_font)
-        title_width = title_bbox[2] - title_bbox[0]
-        draw.text(((width - title_width) / 2, 100), title, fill='black', font=title_font)
+        # 4. 부제 "Certificate of Completion"
+        subtitle_text = "Certificate of Completion"
+        s_bbox = draw.textbbox((0, 0), subtitle_text, font=subtitle_font)
+        s_w = s_bbox[2] - s_bbox[0]
+        draw.text(((width - s_w) / 2, 190 * s), subtitle_text, fill='#6b7280', font=subtitle_font)
         
-        subtitle = "Certificate of Completion"
-        subtitle_bbox = draw.textbbox((0, 0), subtitle, font=subtitle_font)
-        subtitle_width = subtitle_bbox[2] - subtitle_bbox[0]
-        draw.text(((width - subtitle_width) / 2, 180), subtitle, fill='gray', font=subtitle_font)
+        # 5. 학생 사진 합성 (우측 상단 3:4 규격: 140x185, 둥근 모서리 + 테두리)
+        photo_w = 140 * s
+        photo_h = 185 * s
+        photo_x = width - (60 * s) - photo_w
+        photo_y = 295 * s
         
-        # 사진 추가
         if photo_buffer:
             try:
-                # 🆕 버퍼 포인터 초기화 (이미 읽혔을 가능성 대비)
                 if hasattr(photo_buffer, 'seek'):
                     photo_buffer.seek(0)
-                
                 photo_img = Image.open(photo_buffer)
+                photo_img = ImageOps.exif_transpose(photo_img).convert('RGBA')
+                photo_img = ImageOps.fit(photo_img, (photo_w, photo_h), method=Image.Resampling.LANCZOS)
                 
-                # RGB 변환 (합성 시 오류 방지)
-                if photo_img.mode != 'RGB':
-                    photo_img = photo_img.convert('RGB')
+                # 둥근 모서리 마스크 (반경 6*s)
+                mask = Image.new('L', (photo_w, photo_h), 0)
+                mask_draw = ImageDraw.Draw(mask)
+                mask_draw.rounded_rectangle([0, 0, photo_w, photo_h], radius=6 * s, fill=255)
                 
-                # 크기 최적화 (조금 더 크게 조정)
-                photo_img.thumbnail((180, 240), Image.Resampling.LANCZOS)
-                
-                # 위치 계산 (성적표 우측 상단)
-                photo_x = width - 230
-                photo_y = 220
-                certificate.paste(photo_img, (photo_x, photo_y))
+                certificate.paste(photo_img, (photo_x, photo_y), mask)
+                draw.rounded_rectangle(
+                    [photo_x, photo_y, photo_x + photo_w, photo_y + photo_h],
+                    radius=6 * s,
+                    outline='#cbd5e1',
+                    width=int(1.5 * s)
+                )
                 logger.info("Photo successfully pasted to certificate")
             except Exception as e:
                 logger.error(f"Failed to add photo to certificate: {e}")
-                # 🆕 실패 시 오류 문구 (디버깅용)
-                draw.text((width - 250, 250), "[사진 로드 실패]", fill='red', font=body_font)
         
-        # 내용
-        y_pos = 300
-        lines = [
-            f"• 성명 : {student_name}",
-            f"• 학교명 : {school_name}",
-            f"• 과정명 : {course_name}",
-            f"• 교육기간 : {start_date} ~ {end_date}",
-            f"• 교육시간 : {total_hours}시간"
+        # 6. 학생 정보 리스트 (좌측 정렬, 라벨·콜론·값 정밀 일렬 정렬)
+        start_x = 65 * s
+        colon_x = start_x + (116 * s)
+        val_x = start_x + (136 * s)
+        start_y = 300 * s
+        line_gap = 46 * s
+        max_val_width = (photo_x - (20 * s) - val_x) if photo_buffer else (width - (70 * s) - val_x)
+        
+        info_items = [
+            ("• 성", "명", str(student_name or "-")),
+            ("• 학", "교  명", str(school_name or "-")),
+            ("• 과", "정  명", str(course_name or "-")),
+            ("• 교육기간", "", str(f"{start_date} ~ {end_date}")),
+            ("• 교육시간", "", str(f"{total_hours}시간")),
         ]
         
-        for line in lines:
-            draw.text((100, y_pos), line, fill='black', font=body_font)
-            y_pos += 50
+        label_end_x = colon_x - (8 * s)
+        for left_part, right_part, val in info_items:
+            draw.text((start_x, start_y), left_part, fill='#000000', font=label_font)
+            if right_part:
+                # 양끝 정렬(성      명, 학  교  명, 과  정  명)
+                rb = draw.textbbox((0, 0), right_part, font=label_font)
+                rw = rb[2] - rb[0]
+                draw.text((label_end_x - rw, start_y), right_part, fill='#000000', font=label_font)
+            draw.text((colon_x, start_y), ":", fill='#000000', font=label_font)
+            
+            # 값이 길면 폰트 크기를 자동 조정하여 사진과 겹치지 않게 방지
+            cur_font = value_font
+            cur_size = 21 * s
+            while cur_size > 14 * s:
+                vb = draw.textbbox((0, 0), val, font=cur_font)
+                if (vb[2] - vb[0]) <= max_val_width:
+                    break
+                cur_size -= 2
+                cur_font = _load_cert_font(bold_font_paths, cur_size)
+            draw.text((val_x, start_y), val, fill='#000000', font=cur_font)
+            start_y += line_gap
         
-        # 증명 문구
-        y_pos += 30
-        cert_text = "귀하는 (주)로보그램에서 주관하는 소정의\n과정을 수료하였음을 증명합니다."
-        for text_line in cert_text.split('\n'):
-            text_bbox = draw.textbbox((0, 0), text_line, font=body_font)
-            text_width = text_bbox[2] - text_bbox[0]
-            draw.text(((width - text_width) / 2, y_pos), text_line, fill='black', font=body_font)
-            y_pos += 40
+        # 7. 수료 증명 문구
+        cert_lines = [
+            "귀하는 (주)로보그램에서 주관하는 소정의",
+            "과정을 수료하였음을 증명합니다."
+        ]
+        stmt_y = 615 * s
+        for text_line in cert_lines:
+            tb = draw.textbbox((0, 0), text_line, font=statement_font)
+            tw = tb[2] - tb[0]
+            draw.text(((width - tw) / 2, stmt_y), text_line, fill='#000000', font=statement_font)
+            stmt_y += 45 * s
         
-        # 발급일
-        y_pos += 30
-        issue_date = f"{get_today_kst().year}년 {get_today_kst().month:02d}월 {get_today_kst().day:02d}일"
-        date_bbox = draw.textbbox((0, 0), issue_date, font=body_font)
-        date_width = date_bbox[2] - date_bbox[0]
-        draw.text(((width - date_width) / 2, y_pos), issue_date, fill='black', font=body_font)
+        # 8. 발급일자
+        today = get_today_kst()
+        issue_date = f"{today.year}년 {today.month:02d}월 {today.day:02d}일"
+        db = draw.textbbox((0, 0), issue_date, font=date_font)
+        dw = db[2] - db[0]
+        draw.text(((width - dw) / 2, 760 * s), issue_date, fill='#000000', font=date_font)
         
-        # 발급 기관
-        y_pos += 60
+        # 9. 하단 발급기관 "(주)로보그램" (자간 0.22em 정중앙) & 10. 직인 밀착 날인
         issuer = "(주)로보그램"
-        issuer_bbox = draw.textbbox((0, 0), issuer, font=title_font)
-        issuer_width = issuer_bbox[2] - issuer_bbox[0]
-        draw.text(((width - issuer_width) / 2, y_pos), issuer, fill='#667eea', font=title_font)
+        letter_spacing = int(50 * 0.22 * s)
+        char_widths = []
+        char_heights = []
+        for ch in issuer:
+            cb = draw.textbbox((0, 0), ch, font=issuer_font)
+            char_widths.append(cb[2] - cb[0])
+            char_heights.append(cb[3] - cb[1])
+        total_issuer_w = sum(char_widths) + letter_spacing * (len(issuer) - 1)
+        issuer_h = max(char_heights) if char_heights else 50 * s
         
-        # 직인 (있으면)
-        try:
-            if os.path.exists('seal.png'):
-                seal_img = Image.open('seal.png')
-                seal_img = seal_img.resize((150, 150), Image.Resampling.LANCZOS)
-                if seal_img.mode == 'RGBA':
-                    certificate.paste(seal_img, (width - 250, y_pos - 30), seal_img)
-                else:
-                    certificate.paste(seal_img, (width - 250, y_pos - 30))
-        except Exception as e:
-            logger.info("Seal image not found or failed to load")
+        text_center_y = 890 * s
+        cur_x = (width - total_issuer_w) / 2
+        text_top_y = text_center_y - (issuer_h / 2) - (4 * s)
         
-        return certificate
+        for idx_ch, ch in enumerate(issuer):
+            draw.text((cur_x, text_top_y), ch, fill='#222222', font=issuer_font)
+            cur_x += char_widths[idx_ch] + letter_spacing
+        
+        text_right_edge = (width + total_issuer_w) / 2
+        
+        # 직인 이미지 로드 및 '램' 글자 오른쪽에 밀착 날인 (size=140*s, gap=-18*s)
+        seal_path = _find_cert_asset([
+            "seal.png",
+            os.path.join("assets", "seal_custom.png"),
+            os.path.join("assets", "seal.png"),
+            os.path.join("코딩캠프용 수료증앱만들기", "assets", "seal_custom.png"),
+            os.path.join("camp_cert", "assets", "seal_custom.png"),
+        ])
+        if seal_path:
+            try:
+                seal_img = Image.open(seal_path).convert('RGBA')
+                # 투명 여백 제거 후 정사각형 직인 크기 맞춤 (108*s, '램' 글자 우측 끝에 자연스럽게 밀착 날인)
+                bbox = seal_img.getbbox()
+                if bbox:
+                    seal_img = seal_img.crop(bbox)
+                seal_size = 108 * s
+                seal_img = seal_img.resize((seal_size, seal_size), Image.Resampling.LANCZOS)
+                r_s, g_s, b_s, a_s = seal_img.split()
+                a_s = a_s.point(lambda p: int(p * 0.92))
+                seal_img = Image.merge('RGBA', (r_s, g_s, b_s, a_s))
+                
+                seal_x = int(text_right_edge - (18 * s))
+                seal_y = int(text_center_y - (seal_size / 2))
+                
+                overlay = Image.new('RGBA', (width, height), (0, 0, 0, 0))
+                overlay.paste(seal_img, (seal_x, seal_y), seal_img)
+                certificate = Image.alpha_composite(certificate, overlay)
+            except Exception as e:
+                logger.warning(f"Seal image not found or failed to load: {e}")
+        
+        return certificate.convert('RGB')
     
     except Exception as e:
         logger.error(f"Error generating certificate: {e}")
@@ -1640,42 +1770,47 @@ def main():
         if is_eligible:
             st.success("🎉 축하합니다! 이 수업의 수료증 발급 자격을 획득하셨습니다!")
             
-            st.markdown("### 📸 사진 업로드")
-            st.info("수료증에 들어갈 사진을 업로드해주세요. (선택사항)")
+            st.markdown("### 📸 사진 등록 (선택사항 — 촬영/선택 시 수료증에 즉시 반영)")
             
-            with st.expander("💡 사진 업로드 팁"):
-                st.markdown("""
-                **iPhone 사용자:**
-                - 설정 → 카메라 → 포맷 → "호환성 우선" 선택
-                
-                **Android 사용자:**
-                - 대부분 자동으로 JPG 형식
-                
-                **권장 사항:**
-                - 정면 사진 (증명사진 스타일)
-                - 밝은 배경
-                - 파일 크기 5MB 이하
-                """)
-            
-            uploaded_photo = st.file_uploader(
-                "사진 선택",
-                type=['png', 'jpg', 'jpeg'],
-                help="📸 사진이 자동으로 회전 보정되고 최적화됩니다",
-                key="student_photo_upload"
+            photo_state_key = f"cert_photo_bytes_{student_name}_{selected_group_info['group_id']}"
+            photo_method = st.radio(
+                "사진 등록 방법 선택",
+                ["📷 카메라로 직접 촬영", "🖼️ 앨범/파일에서 선택"],
+                horizontal=True,
+                key=f"photo_method_{selected_group_info['group_id']}"
             )
             
-            photo_buffer = None
-            preview_img = None
+            raw_photo_input = None
+            if photo_method == "📷 카메라로 직접 촬영":
+                raw_photo_input = st.camera_input(
+                    "얼굴이 정면으로 나오도록 촬영해주세요",
+                    key=f"student_photo_camera_{selected_group_info['group_id']}"
+                )
+            else:
+                raw_photo_input = st.file_uploader(
+                    "사진 선택 (스마트폰 앨범/카메라 지원)",
+                    type=['png', 'jpg', 'jpeg', 'webp'],
+                    help="📸 사진이 자동으로 회전 보정되고 3:4 증명사진 비율로 최적화됩니다",
+                    key=f"student_photo_upload_{selected_group_info['group_id']}"
+                )
             
-            if uploaded_photo:
-                photo_buffer, preview_img = process_certificate_photo(uploaded_photo)
-                
-                if photo_buffer and preview_img:
-                    col1, col2 = st.columns([1, 2])
-                    with col1:
-                        st.image(preview_img, caption="업로드된 사진", width=150)
-                    with col2:
-                        st.success("✅ 사진이 성공적으로 업로드되었습니다!")
+            if raw_photo_input is not None:
+                processed_buf, preview_img = process_certificate_photo(raw_photo_input)
+                if processed_buf and preview_img:
+                    st.session_state[photo_state_key] = processed_buf.getvalue()
+            
+            photo_buffer = None
+            if st.session_state.get(photo_state_key):
+                photo_buffer = io.BytesIO(st.session_state[photo_state_key])
+                col1, col2 = st.columns([1, 2])
+                with col1:
+                    st.image(photo_buffer, caption="등록된 사진 (3:4)", width=130)
+                    photo_buffer.seek(0)
+                with col2:
+                    st.success("✅ 사진이 수료증에 자동 반영되었습니다!")
+                    if st.button("🗑️ 등록된 사진 지우기", key=f"clear_cert_photo_{selected_group_info['group_id']}"):
+                        st.session_state.pop(photo_state_key, None)
+                        st.rerun()
             
             st.markdown("###")
             
@@ -1710,37 +1845,35 @@ def main():
             else:
                 course_name = f"{group_name} 과정"
             
-            # 수료증 발급 버튼
-            if st.button("🎓 수료증 발급", use_container_width=True, type="primary", key="student_auto_1546"):
-                with st.spinner("수료증 생성 중..."):
-                    certificate_img = generate_certificate(
-                        student_name=student_name,
-                        school_name=school_name,
-                        course_name=course_name,
-                        start_date=str(selected_group_info['start_date']),
-                        end_date=str(selected_group_info['end_date']),
-                        total_hours=total_hours,
-                        photo_buffer=photo_buffer
-                    )
-                    
-                    if certificate_img:
-                        buf = io.BytesIO()
-                        certificate_img.save(buf, format='PNG')
-                        buf.seek(0)
-                        
-                        st.markdown("###")
-                        st.markdown("### 🎓 당신의 수료증")
-                        st.image(buf, use_container_width=True)
-                        
-                        st.download_button(
-                            "📥 수료증 다운로드 (PNG)",
-                            buf.getvalue(),
-                            file_name=f"{student_name}_{selected_group_info['group_name']}_수료증.png",
-                            mime="image/png",
-                            use_container_width=True,
-                            key=f"download_cert_png_{student_name}_{selected_group_info['group_id']}"
-                        )
-                        st.balloons()
+            # 수료증 실시간 자동 미리보기 및 다운로드 (사진 촬영/업로드 시 즉시 반영!)
+            with st.spinner("수료증 렌더링 중..."):
+                certificate_img = generate_certificate(
+                    student_name=student_name,
+                    school_name=school_name,
+                    course_name=course_name,
+                    start_date=str(selected_group_info['start_date']),
+                    end_date=str(selected_group_info['end_date']),
+                    total_hours=total_hours,
+                    photo_buffer=photo_buffer
+                )
+            
+            if certificate_img:
+                buf = io.BytesIO()
+                certificate_img.save(buf, format='PNG')
+                buf.seek(0)
+                
+                st.markdown("### 🎓 나의 수료증 미리보기")
+                st.image(buf, use_container_width=True)
+                
+                st.download_button(
+                    "📥 고화질 수료증 다운로드 (PNG)",
+                    buf.getvalue(),
+                    file_name=f"{student_name}_{selected_group_info['group_name']}_수료증.png",
+                    mime="image/png",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"download_cert_png_{student_name}_{selected_group_info['group_id']}"
+                )
         
         else:
             st.warning("🎯 이 수업의 수료증 발급 조건을 아직 충족하지 못했습니다.")
