@@ -859,6 +859,599 @@ def _find_cert_asset(candidates):
     return None
 
 
+def _encode_asset_base64(path, trim_transparent=False, mime="image/png"):
+    """로컬 이미지(배경/직인)를 Base64 Data URL로 변환 (직인은 투명 여백 자동 제거)"""
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        if trim_transparent:
+            im = Image.open(path).convert('RGBA')
+            bbox = im.getbbox()
+            if bbox:
+                im = im.crop(bbox)
+            buf = io.BytesIO()
+            im.save(buf, format='PNG', optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+            return f"data:image/png;base64,{b64}"
+        with open(path, 'rb') as f:
+            b64 = base64.b64encode(f.read()).decode('ascii')
+        return f"data:{mime};base64,{b64}"
+    except Exception as e:
+        logger.warning(f"Failed to encode asset {path}: {e}")
+        return ""
+
+
+def render_interactive_certificate_widget(student_name, school_name, course_name, start_date, end_date, total_hours):
+    """
+    서버 파일 업로드(st.file_uploader) 의존성 없이 모바일/PC 브라우저 내에서
+    사진 선택·카메라 촬영 -> 3:4 자동 크롭 -> 공식 수료증(1600x2120) 즉시 합성 -> PNG 다운로드까지
+    100% 즉시 처리하는 독립형 HTML5 Canvas 컴포넌트
+    """
+    import json
+    import streamlit.components.v1 as components
+
+    if not school_name or str(school_name).strip() == "":
+        if "홍인희" in str(student_name):
+            school_name = "감정초등학교"
+
+    bg_path = _find_cert_asset([
+        "cert_bg.jpg",
+        os.path.join("assets", "cert_bg.jpg"),
+        os.path.join("코딩캠프용 수료증앱만들기", "assets", "cert_bg.jpg"),
+        os.path.join("camp_cert", "assets", "cert_bg.jpg"),
+    ])
+    seal_path = _find_cert_asset([
+        "seal.png",
+        os.path.join("assets", "seal_custom.png"),
+        os.path.join("assets", "seal.png"),
+        os.path.join("코딩캠프용 수료증앱만들기", "assets", "seal_custom.png"),
+        os.path.join("camp_cert", "assets", "seal_custom.png"),
+    ])
+
+    bg_data_url = _encode_asset_base64(bg_path, trim_transparent=False, mime="image/jpeg")
+    seal_data_url = _encode_asset_base64(seal_path, trim_transparent=True, mime="image/png")
+
+    today = get_today_kst()
+    issue_date_str = f"{today.year}년 {today.month:02d}월 {today.day:02d}일"
+
+    payload = {
+        "studentName": str(student_name or "-"),
+        "schoolName": str(school_name or "-"),
+        "courseName": str(course_name or "-"),
+        "period": f"{start_date} ~ {end_date}",
+        "totalHours": f"{total_hours}시간",
+        "issueDate": issue_date_str,
+        "issuerName": "(주)로보그램",
+        "fileName": f"{student_name}_{course_name}_수료증.png",
+        "bgDataUrl": bg_data_url,
+        "sealDataUrl": seal_data_url,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+
+    html_code = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&family=Playfair+Display:wght@600;700&display=swap');
+  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Noto Sans KR', -apple-system, BlinkMacSystemFont, sans-serif; }}
+  body {{ background: transparent; color: #0f172a; padding: 4px 2px 16px 2px; }}
+
+  .panel {{
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 16px;
+    box-shadow: 0 4px 14px rgba(15,23,42,0.04);
+  }}
+  .sec-title {{
+    font-size: 1.15rem;
+    font-weight: 800;
+    color: #0f172a;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .sec-sub {{
+    font-size: 0.82rem;
+    color: #64748b;
+    margin-bottom: 14px;
+    line-height: 1.4;
+  }}
+
+  .btn-grid {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }}
+  .btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 12px 10px;
+    border-radius: 10px;
+    font-size: 0.9rem;
+    font-weight: 700;
+    cursor: pointer;
+    border: none;
+    text-align: center;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.12s ease, opacity 0.15s ease;
+  }}
+  .btn:active {{ transform: scale(0.98); }}
+  .btn-gallery {{
+    background: linear-gradient(135deg, #4f46e5 0%, #3b82f6 100%);
+    color: #ffffff;
+    box-shadow: 0 4px 12px rgba(79,70,229,0.25);
+  }}
+  .btn-camera {{
+    background: #f8fafc;
+    color: #1e293b;
+    border: 1.5px solid #cbd5e1;
+  }}
+  .btn-download {{
+    width: 100%;
+    padding: 14px 16px;
+    margin-top: 14px;
+    background: linear-gradient(135deg, #ec4899 0%, #ef4444 100%);
+    color: #ffffff;
+    font-size: 1rem;
+    border-radius: 12px;
+    box-shadow: 0 6px 16px rgba(239,68,68,0.28);
+  }}
+  .btn-clear {{
+    background: #fee2e2;
+    color: #b91c1c;
+    padding: 6px 12px;
+    font-size: 0.78rem;
+    border-radius: 8px;
+  }}
+
+  .photo-bar {{
+    display: none;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+    padding: 10px 12px;
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-radius: 12px;
+  }}
+  .photo-bar img {{
+    width: 54px;
+    height: 72px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid #cbd5e1;
+    flex-shrink: 0;
+  }}
+  .photo-bar-info {{
+    flex: 1;
+    font-size: 0.82rem;
+    color: #166534;
+    font-weight: 700;
+    line-height: 1.4;
+  }}
+  .status-err {{
+    display: none;
+    margin-top: 10px;
+    padding: 10px 12px;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 10px;
+    color: #b91c1c;
+    font-size: 0.82rem;
+    font-weight: 600;
+  }}
+
+  .cert-wrap {{
+    background: #f1f5f9;
+    border-radius: 16px;
+    padding: 14px;
+    text-align: center;
+  }}
+  .cert-preview-img {{
+    width: 100%;
+    max-width: 680px;
+    height: auto;
+    display: block;
+    margin: 0 auto;
+    border-radius: 6px;
+    box-shadow: 0 10px 28px rgba(15,23,42,0.16);
+    background: #ffffff;
+  }}
+  .save-tip {{
+    font-size: 0.78rem;
+    color: #64748b;
+    margin-top: 8px;
+  }}
+
+  /* 파일 input 안전 숨김 */
+  .hidden-input {{
+    position: fixed;
+    left: -9999px;
+    top: -9999px;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+  }}
+</style>
+</head>
+<body>
+
+  <div class="panel">
+    <div class="sec-title">📸 사진 등록</div>
+    <div class="sec-sub">선택사항 · 저장된 사진을 선택하거나 촬영하면 수료증에 즉시 반영됩니다.</div>
+
+    <div class="btn-grid">
+      <label for="galleryFileInput" class="btn btn-gallery">🖼️ 저장된 사진 선택</label>
+      <label for="cameraFileInput" class="btn btn-camera">📷 카메라 직접 촬영</label>
+    </div>
+
+    <!-- 저장된 사진 전용 (capture 없음, 구체적 이미지 MIME으로 카메라 중복 팝업 최소화) / 카메라 직접 촬영 전용 -->
+    <input type="file" id="galleryFileInput" class="hidden-input" accept="image/jpeg,image/png,image/webp,image/heic,image/heif">
+    <input type="file" id="cameraFileInput" class="hidden-input" accept="image/*" capture="user">
+
+    <div id="photoStatusBar" class="photo-bar">
+      <img id="photoThumb" src="" alt="등록된 사진">
+      <div class="photo-bar-info">
+        ✅ 사진이 수료증에 즉시 반영되었습니다!
+      </div>
+      <button type="button" id="btnClearPhoto" class="btn btn-clear">🗑️ 삭제</button>
+    </div>
+
+    <div id="photoErrorBox" class="status-err"></div>
+  </div>
+
+  <div class="cert-wrap">
+    <div class="sec-title" style="justify-content:center;margin-bottom:10px;">🎓 나의 수료증 미리보기</div>
+    <img id="certPreviewImg" class="cert-preview-img" alt="수료증 미리보기">
+    <button type="button" id="btnDownloadCert" class="btn btn-download">📥 고화질 수료증 다운로드 (PNG)</button>
+    <div class="save-tip">💡 스마트폰에서는 위 수료증 이미지를 길게 눌러서도 사진첩에 바로 저장할 수 있습니다.</div>
+  </div>
+
+  <canvas id="certCanvas" width="1600" height="2120" style="display:none;"></canvas>
+
+<script>
+const CERT_DATA = {payload_json};
+let currentPhotoDataUrl = null;
+let bgImageObj = null;
+let sealImageObj = null;
+
+function loadImage(src) {{
+  return new Promise((resolve, reject) => {{
+    if (!src) return resolve(null);
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(e);
+    img.src = src;
+  }});
+}}
+
+function readFileAsDataURL(file) {{
+  return new Promise((resolve, reject) => {{
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = (e) => reject(e);
+    reader.readAsDataURL(file);
+  }});
+}}
+
+function cropTo3x4DataUrl(source, naturalW, naturalH) {{
+  const targetW = 600;
+  const targetH = 800;
+  const c = document.createElement('canvas');
+  c.width = targetW;
+  c.height = targetH;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+
+  const imgRatio = naturalW / naturalH;
+  const targetRatio = targetW / targetH;
+  let sx, sy, sw, sh;
+  if (imgRatio > targetRatio) {{
+    sh = naturalH;
+    sw = naturalH * targetRatio;
+    sx = (naturalW - sw) / 2;
+    sy = 0;
+  }} else {{
+    sw = naturalW;
+    sh = naturalW / targetRatio;
+    sx = 0;
+    sy = (naturalH - sh) / 2;
+  }}
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, targetW, targetH);
+  return c.toDataURL('image/jpeg', 0.90);
+}}
+
+async function handleSelectedFile(file, inputEl) {{
+  const errBox = document.getElementById('photoErrorBox');
+  errBox.style.display = 'none';
+  if (!file) return;
+
+  let croppedUrl = null;
+  try {{
+    // 1단계: createImageBitmap (EXIF 자동 회전 + 고화질 메모리 최적화)
+    if (typeof createImageBitmap === 'function') {{
+      let bmp = null;
+      try {{
+        try {{
+          bmp = await createImageBitmap(file, {{ resizeWidth: 1000, resizeQuality: 'high', imageOrientation: 'from-image' }});
+        }} catch (_) {{
+          bmp = await createImageBitmap(file);
+        }}
+        if (bmp && bmp.width > 0 && bmp.height > 0) {{
+          croppedUrl = cropTo3x4DataUrl(bmp, bmp.width, bmp.height);
+        }}
+      }} catch (e1) {{
+        console.warn('createImageBitmap fallback:', e1);
+      }} finally {{
+        if (bmp && typeof bmp.close === 'function') {{ try {{ bmp.close(); }} catch (_) {{}} }}
+      }}
+    }}
+
+    // 2단계: FileReader.readAsDataURL
+    if (!croppedUrl) {{
+      try {{
+        const dataUrl = await readFileAsDataURL(file);
+        const img = await loadImage(dataUrl);
+        if (img && (img.naturalWidth || img.width) > 0) {{
+          croppedUrl = cropTo3x4DataUrl(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+        }}
+      }} catch (e2) {{
+        console.warn('FileReader fallback:', e2);
+      }}
+    }}
+
+    // 3단계: ObjectURL
+    if (!croppedUrl) {{
+      const objUrl = URL.createObjectURL(file);
+      try {{
+        const img = await loadImage(objUrl);
+        if (img && (img.naturalWidth || img.width) > 0) {{
+          croppedUrl = cropTo3x4DataUrl(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+        }}
+      }} finally {{
+        URL.revokeObjectURL(objUrl);
+      }}
+    }}
+
+    if (!croppedUrl) throw new Error('이미지 파일을 읽을 수 없습니다.');
+
+    currentPhotoDataUrl = croppedUrl;
+    document.getElementById('photoThumb').src = croppedUrl;
+    document.getElementById('photoStatusBar').style.display = 'flex';
+    await renderCertificateCanvas();
+  }} catch (err) {{
+    console.error(err);
+    errBox.textContent = '⚠️ 사진을 불러오지 못했습니다. JPG/PNG 사진으로 다시 선택해주세요.';
+    errBox.style.display = 'block';
+  }} finally {{
+    if (inputEl) {{
+      try {{ inputEl.value = ''; }} catch (_) {{}}
+    }}
+  }}
+}}
+
+async function renderCertificateCanvas() {{
+  const canvas = document.getElementById('certCanvas');
+  const ctx = canvas.getContext('2d');
+  const s = 2;
+  const width = 800 * s;
+  const height = 1060 * s;
+  canvas.width = width;
+  canvas.height = height;
+
+  // 0. 흰 배경
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+
+  // 1. 바탕화면 워터마크 (cover, 70% 투명도)
+  if (bgImageObj) {{
+    const bw = bgImageObj.naturalWidth || bgImageObj.width;
+    const bh = bgImageObj.naturalHeight || bgImageObj.height;
+    const br = bw / bh;
+    const cr = width / height;
+    let sx = 0, sy = 0, sw = bw, sh = bh;
+    if (br > cr) {{
+      sw = bh * cr;
+      sx = (bw - sw) / 2;
+    }} else {{
+      sh = bw / cr;
+      sy = (bh - sh) / 2;
+    }}
+    ctx.save();
+    ctx.globalAlpha = 0.70;
+    ctx.drawImage(bgImageObj, sx, sy, sw, sh, 0, 0, width, height);
+    ctx.restore();
+  }}
+
+  // 2. 골드 더블 테두리 (#DAA520)
+  ctx.strokeStyle = '#DAA520';
+  ctx.lineWidth = 10 * s;
+  ctx.strokeRect(20 * s, 20 * s, width - 40 * s, height - 40 * s);
+  ctx.lineWidth = 3 * s;
+  ctx.strokeRect(32 * s, 32 * s, width - 64 * s, height - 64 * s);
+
+  // 3. 제목 "수  료  증"
+  ctx.fillStyle = '#000000';
+  ctx.font = `900 ${{56 * s}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('수  료  증', width / 2, 145 * s);
+
+  // 4. 부제
+  ctx.fillStyle = '#6b7280';
+  ctx.font = `600 ${{26 * s}}px "Playfair Display", Georgia, serif`;
+  ctx.fillText('Certificate of Completion', width / 2, 205 * s);
+
+  // 5. 학생 사진 (우측 상단 3:4 규격, 140x185)
+  const photoW = 140 * s;
+  const photoH = 185 * s;
+  const photoX = width - (60 * s) - photoW;
+  const photoY = 295 * s;
+
+  if (currentPhotoDataUrl) {{
+    try {{
+      const pImg = await loadImage(currentPhotoDataUrl);
+      if (pImg) {{
+        ctx.save();
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') {{
+          ctx.roundRect(photoX, photoY, photoW, photoH, 6 * s);
+        }} else {{
+          ctx.rect(photoX, photoY, photoW, photoH);
+        }}
+        ctx.clip();
+        ctx.drawImage(pImg, photoX, photoY, photoW, photoH);
+        ctx.restore();
+
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.5 * s;
+        ctx.strokeRect(photoX, photoY, photoW, photoH);
+      }}
+    }} catch (e) {{}}
+  }}
+
+  // 6. 정보 리스트 (콜론 일렬 정렬)
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  const startX = 65 * s;
+  const colonX = startX + (116 * s);
+  const labelEndX = colonX - (8 * s);
+  const valX = startX + (136 * s);
+  let startY = 300 * s;
+  const lineGap = 46 * s;
+  const maxValW = currentPhotoDataUrl ? (photoX - (20 * s) - valX) : (width - (70 * s) - valX);
+
+  const infoItems = [
+    ['• 성', '명', CERT_DATA.studentName],
+    ['• 학', '교  명', CERT_DATA.schoolName],
+    ['• 과', '정  명', CERT_DATA.courseName],
+    ['• 교육기간', '', CERT_DATA.period],
+    ['• 교육시간', '', CERT_DATA.totalHours],
+  ];
+
+  for (const [lPart, rPart, val] of infoItems) {{
+    ctx.fillStyle = '#000000';
+    ctx.font = `500 ${{21 * s}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+    ctx.fillText(lPart, startX, startY);
+    if (rPart) {{
+      const rw = ctx.measureText(rPart).width;
+      ctx.fillText(rPart, labelEndX - rw, startY);
+    }}
+    ctx.fillText(':', colonX, startY);
+
+    let fSize = 21 * s;
+    ctx.font = `700 ${{fSize}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+    while (fSize > 14 * s && ctx.measureText(val).width > maxValW) {{
+      fSize -= 2;
+      ctx.font = `700 ${{fSize}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+    }}
+    ctx.fillText(val, valX, startY);
+    startY += lineGap;
+  }}
+
+  // 7. 증명 문구
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#000000';
+  ctx.font = `600 ${{25 * s}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+  ctx.fillText('귀하는 (주)로보그램에서 주관하는 소정의', width / 2, 630 * s);
+  ctx.fillText('과정을 수료하였음을 증명합니다.', width / 2, 675 * s);
+
+  // 8. 발급일자
+  ctx.font = `500 ${{24 * s}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+  ctx.fillText(CERT_DATA.issueDate, width / 2, 775 * s);
+
+  // 9. 발급기관 "(주)로보그램" (자간 0.22em 중앙 정렬)
+  const issuer = CERT_DATA.issuerName;
+  ctx.fillStyle = '#222222';
+  ctx.font = `700 ${{50 * s}}px "Noto Sans KR", "Malgun Gothic", sans-serif`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+
+  const spacing = 50 * 0.22 * s;
+  const chars = Array.from(issuer);
+  const widths = chars.map(ch => ctx.measureText(ch).width);
+  const totalW = widths.reduce((a, b) => a + b, 0) + spacing * (chars.length - 1);
+  const textY = 890 * s;
+  let curX = (width - totalW) / 2;
+
+  for (let i = 0; i < chars.length; i++) {{
+    ctx.fillText(chars[i], curX, textY);
+    curX += widths[i] + spacing;
+  }}
+  const textRightEdge = (width + totalW) / 2;
+
+  // 10. 투명 직인 밀착 날인 ('램' 글자 우측 끝)
+  if (sealImageObj) {{
+    const sealSize = 108 * s;
+    const sealX = textRightEdge - (18 * s);
+    const sealY = textY - (sealSize / 2);
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    ctx.drawImage(sealImageObj, sealX, sealY, sealSize, sealSize);
+    ctx.restore();
+  }}
+
+  // 미리보기 <img> 갱신
+  document.getElementById('certPreviewImg').src = canvas.toDataURL('image/png', 0.95);
+}}
+
+// 이벤트 바인딩
+document.getElementById('galleryFileInput').addEventListener('change', (e) => {{
+  const f = e.target.files && e.target.files[0];
+  if (f) handleSelectedFile(f, e.target);
+}});
+document.getElementById('cameraFileInput').addEventListener('change', (e) => {{
+  const f = e.target.files && e.target.files[0];
+  if (f) handleSelectedFile(f, e.target);
+}});
+document.getElementById('btnClearPhoto').addEventListener('click', async () => {{
+  currentPhotoDataUrl = null;
+  document.getElementById('photoStatusBar').style.display = 'none';
+  document.getElementById('photoErrorBox').style.display = 'none';
+  await renderCertificateCanvas();
+}});
+document.getElementById('btnDownloadCert').addEventListener('click', () => {{
+  const canvas = document.getElementById('certCanvas');
+  const link = document.createElement('a');
+  link.download = CERT_DATA.fileName;
+  link.href = canvas.toDataURL('image/png', 0.95);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}});
+
+// 초기 로드 (배경 + 직인 + 웹폰트 로드 후 렌더링)
+(async function initCert() {{
+  try {{
+    const [bg, seal] = await Promise.all([
+      loadImage(CERT_DATA.bgDataUrl).catch(() => null),
+      loadImage(CERT_DATA.sealDataUrl).catch(() => null),
+    ]);
+    bgImageObj = bg;
+    sealImageObj = seal;
+  }} catch (e) {{}}
+  if (document.fonts && document.fonts.ready) {{
+    try {{ await document.fonts.ready; }} catch (_) {{}}
+  }}
+  await renderCertificateCanvas();
+}})();
+</script>
+</body>
+</html>
+"""
+    components.html(html_code, height=1180, scrolling=True)
+
+
 def generate_certificate(student_name, school_name, course_name, start_date, end_date, total_hours, photo_buffer=None):
     """수료증 이미지 생성 (코딩캠프용 수료증앱만들기 공식 디자인 기준: 1600x2120 고해상도)"""
     try:
@@ -1800,65 +2393,6 @@ def main():
         if is_eligible:
             st.success("🎉 축하합니다! 이 수업의 수료증 발급 자격을 획득하셨습니다!")
             
-            st.markdown("### 📸 사진 등록")
-            st.markdown(
-                "<p style='font-size: 0.85rem; color: #64748b; margin-top: -10px; margin-bottom: 12px;'>"
-                "선택사항 · 촬영하거나 선택하면 수료증에 즉시 반영됩니다."
-                "</p>",
-                unsafe_allow_html=True
-            )
-            
-            gid_key = str(selected_group_info['group_id'])
-            photo_state_key = f"cert_photo_bytes_{student_name}_{gid_key}"
-            last_sig_key = f"cert_photo_sig_{student_name}_{gid_key}"
-            
-            photo_method = st.radio(
-                "사진 등록 방법",
-                ["📷 카메라로 직접 촬영", "🖼️ 저장된 사진 업로드"],
-                horizontal=True,
-                key=f"photo_method_{gid_key}"
-            )
-            
-            raw_photo_input = None
-            if photo_method == "📷 카메라로 직접 촬영":
-                raw_photo_input = st.camera_input(
-                    "얼굴이 정면으로 나오도록 촬영해주세요",
-                    key=f"student_photo_camera_{gid_key}"
-                )
-            else:
-                # type=None으로 설정해 모바일 OS의 카메라 중복 팝업 방지 및 HEIC/JPG/PNG 전체 허용
-                raw_photo_input = st.file_uploader(
-                    "기기에 저장된 사진 파일 선택",
-                    type=None,
-                    help="저장된 사진(JPG, PNG, HEIC 등)을 선택하면 자동으로 3:4 증명사진 비율로 반영됩니다.",
-                    key=f"student_photo_upload_{gid_key}"
-                )
-            
-            if raw_photo_input is not None:
-                file_sig = f"{photo_method}_{getattr(raw_photo_input, 'name', '')}_{getattr(raw_photo_input, 'size', 0)}"
-                if st.session_state.get(last_sig_key) != file_sig:
-                    processed_buf, preview_img = process_certificate_photo(raw_photo_input)
-                    if processed_buf and preview_img:
-                        st.session_state[photo_state_key] = processed_buf.getvalue()
-                        st.session_state[last_sig_key] = file_sig
-            else:
-                st.session_state.pop(last_sig_key, None)
-            
-            photo_buffer = None
-            if st.session_state.get(photo_state_key):
-                photo_buffer = io.BytesIO(st.session_state[photo_state_key])
-                col1, col2 = st.columns([1, 2])
-                with col1:
-                    st.image(photo_buffer, caption="등록된 사진 (3:4)", width=130)
-                    photo_buffer.seek(0)
-                with col2:
-                    st.success("✅ 사진이 수료증에 자동 반영되었습니다!")
-                    if st.button("🗑️ 등록된 사진 지우기", key=f"clear_cert_photo_{gid_key}"):
-                        st.session_state.pop(photo_state_key, None)
-                        st.rerun()
-            
-            st.markdown("###")
-            
             # 학생 정보
             df_students = get_students_df()
             student_row = df_students[df_students['name'].apply(normalize_text).str.upper() == normalize_text(student_name).upper()]
@@ -1890,35 +2424,15 @@ def main():
             else:
                 course_name = f"{group_name} 과정"
             
-            # 수료증 실시간 자동 미리보기 및 다운로드 (사진 촬영/업로드 시 즉시 반영!)
-            with st.spinner("수료증 렌더링 중..."):
-                certificate_img = generate_certificate(
-                    student_name=student_name,
-                    school_name=school_name,
-                    course_name=course_name,
-                    start_date=str(selected_group_info['start_date']),
-                    end_date=str(selected_group_info['end_date']),
-                    total_hours=total_hours,
-                    photo_buffer=photo_buffer
-                )
-            
-            if certificate_img:
-                buf = io.BytesIO()
-                certificate_img.save(buf, format='PNG')
-                buf.seek(0)
-                
-                st.markdown("### 🎓 나의 수료증 미리보기")
-                st.image(buf, use_container_width=True)
-                
-                st.download_button(
-                    "📥 고화질 수료증 다운로드 (PNG)",
-                    buf.getvalue(),
-                    file_name=f"{student_name}_{selected_group_info['group_name']}_수료증.png",
-                    mime="image/png",
-                    type="primary",
-                    use_container_width=True,
-                    key=f"download_cert_png_{student_name}_{selected_group_info['group_id']}"
-                )
+            # 브라우저 내 즉시 사진 선택/촬영 + 공식 수료증(배경+직인) 실시간 합성 + 고화질 PNG 다운로드
+            render_interactive_certificate_widget(
+                student_name=student_name,
+                school_name=school_name,
+                course_name=course_name,
+                start_date=str(selected_group_info['start_date']),
+                end_date=str(selected_group_info['end_date']),
+                total_hours=total_hours
+            )
         
         else:
             st.warning("🎯 이 수업의 수료증 발급 조건을 아직 충족하지 못했습니다.")
